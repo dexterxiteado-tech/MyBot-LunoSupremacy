@@ -957,15 +957,12 @@ async function tryUpdateYtDlp(bin) {
 
 async function ensureYtDlp() {
   if (process.env.YTDLP_PATH) return;
-  try {
-    await runProcess("yt-dlp", ["--version"], 15000);   // ¿hay uno instalado?
-    YTDLP_BIN = "yt-dlp";
-    // FIX: antes hacía return aquí y la versión quedaba congelada
-    // desde el build de Docker. Ahora intenta actualizarla.
-    await tryUpdateYtDlp("yt-dlp");
-    return;
-  } catch (_) {}
-
+  // FIX v5: en Termux `yt-dlp <url>` plano funciona porque ahi yt-dlp
+  // esta actualizado. En Render el binario de /usr/local/bin es del build
+  // de Docker y `yt-dlp -U` suele fallar por permisos, asi que la version
+  // quedaba congelada y el extractor de IG/TikTok se rompia.
+  // Ahora se baja el latest a un tmp escribible y ESE es el que se usa;
+  // el del sistema solo queda como respaldo si la descarga falla.
   try {
     fs.mkdirSync(path.dirname(YTDLP_LOCAL), { recursive: true });
     const asset = process.arch === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux";
@@ -979,13 +976,20 @@ async function ensureYtDlp() {
     const tmp = YTDLP_LOCAL + ".tmp";
     fs.writeFileSync(tmp, buf, { mode: 0o755 });
     fs.renameSync(tmp, YTDLP_LOCAL);
-    log("[YTDLP] Instalado:", formatBytes(buf.length));
-  } catch (e) {
-    log("[YTDLP] No se pudo descargar:", e.message);
-  }
-  if (fs.existsSync(YTDLP_LOCAL)) {
     YTDLP_BIN = YTDLP_LOCAL;
-    await tryUpdateYtDlp(YTDLP_LOCAL);
+    const v = await runProcess(YTDLP_BIN, ["--version"], 15000).catch(() => null);
+    log("[YTDLP] Local latest:", String(v?.stdout || "").trim(), formatBytes(buf.length));
+    return;
+  } catch (e) {
+    log("[YTDLP] No se pudo bajar el latest, se usa el del sistema:", e.message);
+  }
+  try {
+    const v = await runProcess("yt-dlp", ["--version"], 15000);
+    YTDLP_BIN = "yt-dlp";
+    log("[YTDLP] Sistema:", String(v.stdout || "").trim());
+    await tryUpdateYtDlp("yt-dlp");
+  } catch (e) {
+    log("[YTDLP] No hay yt-dlp del sistema:", e.message);
   }
 }
 
@@ -1103,7 +1107,66 @@ async function sendInfoCard(sock, jid, info, mode, sourceCommand, url) {
   await sock.sendMessage(jid, { text: caption });
 }
 
+function cleanMediaUrl(rawUrl) {
+  // FIX v3: Instagram/TikTok/FB a veces vienen con ?avpt=, ?igsh=, ?utm_*, etc.
+  // que confunden al extractor y devuelven un titulo generico sin duracion.
+  // Se conserva solo la ruta del reel/video.
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    if (host.endsWith("instagram.com")) {
+      const m = u.pathname.match(/\/(reel|reels|p|tv)\/([A-Za-z0-9_-]+)/);
+      if (m) return `https://www.instagram.com/${m[1]}/${m[2]}/`;
+    }
+    if (host.endsWith("tiktok.com")) {
+      const m = u.pathname.match(/\/video\/(\d+)/);
+      if (m) return `https://www.tiktok.com/video/${m[1]}`;
+    }
+    if (host.endsWith("facebook.com") || host === "fb.watch") {
+      u.search = "";
+      return u.toString();
+    }
+  } catch (_) {}
+  return rawUrl;
+}
+
+async function probeVideoFile(filePath) {
+  // Devuelve { ok, duration, codec } o { ok: false } si ffprobe no lo reconoce.
+  const ffprobeBin = process.env.FFPROBE_PATH || "ffprobe";
+  try {
+    const r = await runProcess(ffprobeBin, [
+      "-v", "error",
+      "-select_streams", "v:0",
+      "-show_entries", "stream=codec_name,width,height",
+      "-show_entries", "format=duration",
+      "-of", "json",
+      filePath
+    ], 30000);
+    const info = JSON.parse(r.stdout || "{}");
+    const stream = (info.streams || [])[0];
+    const duration = Number(info.format?.duration || 0);
+    if (!stream || !stream.codec_name) return { ok: false, duration: 0, codec: "" };
+    return { ok: true, duration: Number.isFinite(duration) ? duration : 0, codec: stream.codec_name };
+  } catch (_) {
+    return { ok: false, duration: 0, codec: "" };
+  }
+}
+
+async function recodeToWhatsappMp4(inputPath, jobDir) {
+  const outPath = inputPath.replace(/\.[^.]+$/, "") + "_wa.mp4";
+  await runProcess(FFMPEG, [
+    "-y", "-i", inputPath,
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+    "-c:a", "aac", "-b:a", "128k",
+    "-movflags", "+faststart",
+    outPath
+  ], 180000);
+  return outPath;
+}
+
 async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
+  // FIX v3: limpiar la URL antes de pasarla a yt-dlp
+  if (typeof url === "string" && /^https?:\/\//i.test(url)) url = cleanMediaUrl(url);
   await ytDlpReady;
   if (activeDownloads.has(jid)) {
     await sock.sendMessage(jid, {
@@ -1207,6 +1270,45 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       }
     }
 
+    // 1b) FIX v4: TikTok directo via TikWM, ANTES de yt-dlp.
+    // El extractor de TikTok de yt-dlp esta roto ("Unexpected response
+    // from webpage request") y actualizar yt-dlp no lo arregla: TikTok
+    // cambio su pagina. TikWM en cambio si resuelve el video (probado
+    // con el vm.tiktok.com/ZSsP2C3Yh/ -> @max.ytoficial 7704400271564131604,
+    // 65 s, mp4 sin marca de agua, 2 MB). Si TikWM falla, se sigue con yt-dlp.
+    if (!downloadedPath && sourceCommand === "tiktok" && mode === "video") {
+      try {
+        await sendGeneric();
+        let resolvedUrl = url;
+        try {
+          const r = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(15000), headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" } });
+          if (r.url) resolvedUrl = r.url;
+          await r.text().catch(() => {});
+        } catch (e) { log("[TIKWM RESOLVE]", e.message); }
+        const apiUrl = "https://www.tikwm.com/api/?url=" + encodeURIComponent(resolvedUrl);
+        const apiRes = await fetch(apiUrl, { signal: AbortSignal.timeout(20000), headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" } });
+        const apiJson = await apiRes.json();
+        if (apiJson?.code !== 0) throw new Error(apiJson?.msg || ("TikWM code " + apiJson?.code));
+        const tData = apiJson.data || {};
+        const directUrl = tData.play || tData.hdplay || tData.wmplay;
+        if (!directUrl) throw new Error("TikWM no devolvio enlace de video");
+        const vidId = String(tData.id || Date.now());
+        const tikPath = path.join(jobDir, "tiktok_" + vidId + ".mp4");
+        const mediaRes = await fetch(directUrl, { signal: AbortSignal.timeout(120000), headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36", "referer": "https://www.tikwm.com/" } });
+        if (!mediaRes.ok) throw new Error("TikWM media HTTP " + mediaRes.status);
+        const buf = Buffer.from(await mediaRes.arrayBuffer());
+        if (buf.length < 50000) throw new Error("TikWM devolvio un archivo demasiado pequeno");
+        fs.writeFileSync(tikPath, buf);
+        downloadedPath = tikPath;
+        videoInfo = { title: tData.title || undefined, duration: tData.duration };
+        log("[TIKWM DIRECTO] Descargado:", sourceCommand, buf.length, "bytes");
+      } catch (e) {
+        log("[TIKWM DIRECTO] Fallo, se sigue con yt-dlp:", e.message);
+        downloadedPath = null;
+        videoInfo = null;
+      }
+    }
+
     // 2) yt-dlp (si no hubo API o falló)
     if (!downloadedPath) {
     const outputTemplate = path.join(
@@ -1255,16 +1357,35 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
     // yt-dlp reciente necesita un motor de JavaScript para YouTube; se usa Node.
     args.push("--js-runtimes", "node");
 
+    // FIX v2: YouTube ya no entrega audio con el cliente web sin PO token
+    // (error "requested format is not available"). El cliente Android
+    // suele entregar m4a sin ese bloqueo, y el formato explícito evita
+    // que yt-dlp se quede sin formato elegible.
+    args.push("--extractor-args", "youtube:player_client=android,web");
     if (mode === "audio") {
       args.push(
+        "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "-x",
         "--audio-format", "mp3",
         "--audio-quality", "5"
       );
-    } else {
+    } else if (isYoutubeUrl(url) || sourceCommand === "ytmp4") {
       args.push(
         "-f",
         "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "--merge-output-format",
+        "mp4",
+        "--remux-video", "mp4",
+        "--postprocessor-args", "ffmpeg:-movflags +faststart"
+      );
+    } else {
+      // FIX v5: para IG/FB/TikTok, formato POR DEFECTO de yt-dlp, igual
+      // que en Termux: `yt-dlp <url>` sin -f. Ahi eligio solo
+      // dash-...v + dash-...a y lo fusiono en un mp4 bueno (reel
+      // DgVQWRppp_U de juli.et_04, 3.33 MiB + 83 KiB).
+      // El selector estricto bv*[ext=mp4] a veces no encuentra formato
+      // en el extractor de IG y dejaba el video sin audio o corrupto.
+      args.push(
         "--merge-output-format",
         "mp4"
       );
@@ -1284,7 +1405,7 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
 
     // Información del contenido (título, canal, duración, miniatura) antes de descargar.
     try {
-      const infoArgs = ["--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json"];
+      const infoArgs = ["--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json", "--extractor-args", "youtube:player_client=android,web"];
       if (cookieFile) infoArgs.push("--cookies", cookieFile);
       infoArgs.push("--js-runtimes", "node");
       infoArgs.push(input);
@@ -1310,11 +1431,27 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
 
     log("[YTDLP] Descargando:", sourceCommand, mode, playIsUrl ? "URL" : "BÚSQUEDA");
 
-    const result = await runProcess(
-      getYtDlpCommand(),
-      args,
-      0 // Sin límite artificial de tiempo para la descarga.
-    );
+    let result;
+    try {
+      result = await runProcess(
+        getYtDlpCommand(),
+        args,
+        0 // Sin límite artificial de tiempo para la descarga.
+      );
+    } catch (dlErr) {
+      const dlMsg = String(dlErr.message || dlErr).toLowerCase();
+      if (!dlMsg.includes("requested format is not available") && !dlMsg.includes("format is not available")) throw dlErr;
+      log("[YTDLP] Formato no disponible, reintentando con cliente iOS y formato best");
+      const retryArgs = [];
+      let skippedFormat = false;
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === "-f") { i++; skippedFormat = true; continue; }
+        if (args[i] === "--extractor-args") { i++; continue; }
+        retryArgs.push(args[i]);
+      }
+      retryArgs.splice(retryArgs.indexOf("--no-simulate") + 1, 0, "-f", mode === "audio" ? "bestaudio/best" : "best", "--extractor-args", "youtube:player_client=ios,android,web");
+      result = await runProcess(getYtDlpCommand(), retryArgs, 0);
+    }
 
     const lines = result.stdout
       .split(/\r?\n/)
@@ -1332,6 +1469,43 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
 
     if (!originalStats.isFile() || originalStats.size <= 0) {
       throw new Error("El archivo descargado está vacío.");
+    }
+
+    // FIX v3: antes se mandaba cualquier archivo >0 bytes, aunque fuera
+    // un HTML de login, un fragmento sin video o un mp4 que WhatsApp no
+    // puede reproducir (por eso salia "problema con el archivo de video").
+    // Ahora se valida con ffprobe y, si hace falta, se recodifica a H.264/AAC.
+    if (mode === "video") {
+      let probe = await probeVideoFile(downloadedPath);
+      if (!probe.ok) {
+        log("[FFPROBE] Archivo no valido, intentando recodificar a H.264/AAC:", downloadedPath);
+        try {
+          const recoded = await recodeToWhatsappMp4(downloadedPath, jobDir);
+          const probe2 = await probeVideoFile(recoded);
+          if (probe2.ok) {
+            downloadedPath = recoded;
+          } else {
+            throw new Error("El archivo descargado no es un video valido (ffprobe no reconoce video). Instagram probablemente pidio login o entrego solo un fragmento; prueba con un cookies.txt valido.");
+          }
+        } catch (e) {
+          if (String(e.message || "").includes("no es un video valido")) throw e;
+          throw new Error("El archivo descargado no es un video valido (ffprobe no reconoce video). Instagram probablemente pidio login o entrego solo un fragmento; prueba con un cookies.txt valido.");
+        }
+      } else if (probe.codec && !["h264", "avc"].includes(String(probe.codec).toLowerCase())) {
+        // WhatsApp no reproduce bien VP9/HEVC en muchos telefonos: recodificar.
+        log("[FFPROBE] Codec no compatible con WhatsApp:", probe.codec, "- recodificando");
+        try {
+          const recoded = await recodeToWhatsappMp4(downloadedPath, jobDir);
+          const probe2 = await probeVideoFile(recoded);
+          if (probe2.ok) downloadedPath = recoded;
+        } catch (e) {
+          log("[RECODE]", e.message);
+        }
+      }
+      if (videoInfo && !videoInfo.duration) {
+        const p3 = await probeVideoFile(downloadedPath);
+        if (p3.ok && p3.duration > 0) videoInfo.duration = p3.duration;
+      }
     }
 
     // Archivo temporal: se envía directamente a WhatsApp y luego se elimina.
@@ -1415,9 +1589,9 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       lower.includes("unexpected response")
     ) {
       response =
-        "⚠️ TikTok / el sitio cambió su página y esta versión de yt-dlp ya no la entiende.\n\n" +
-        "Ya intenté actualizar yt-dlp automáticamente al arrancar. Si sigue fallando, haz un redeploy en Render para bajar la última versión del Dockerfile, y prueba de nuevo en unos minutos.\n\n" +
-        "Para TikTok, también prueba .tiktoksearch y luego Download, que ahora intenta el enlace directo de TikWM antes de usar yt-dlp.";
+        "⚠️ TikTok cambió su página y yt-dlp ya no la entiende.\n\n" +
+        "El bot ya prueba TikWM directo antes de yt-dlp para .tiktok, y si TikWM también falló con ese enlace, prueba con .tiktoksearch y luego Download.\n\n" +
+        "Si sigue fallando, haz un redeploy en Render para bajar la última versión, y prueba de nuevo en unos minutos.";
     } else if (
       lower.includes("private video") ||
       lower.includes("video unavailable") ||
@@ -1429,7 +1603,9 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       lower.includes("requested format is not available")
     ) {
       response =
-        "❌ No se encontró un formato compatible.";
+        "❌ No se encontró un formato compatible para ese vídeo.\n\n" +
+        "Ya se reintentó con otro cliente de YouTube. Prueba con el enlace directo del vídeo:\n.play https://youtu.be/...\n\n" +
+        "Si es un Short, un en vivo o un vídeo con restricción, YouTube a veces no entrega audio descargable desde el servidor.";
     } else if (
       lower.includes("ffmpeg") ||
       lower.includes("ffprobe")
@@ -1438,6 +1614,13 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
         "❌ Error de FFmpeg. Comprueba: command -v ffmpeg";
     } else if (lower.includes("tiempo de espera")) {
       response = "⏱️ La descarga tardó demasiado y fue cancelada.";
+    } else if (
+      lower.includes("no es un video valido")
+    ) {
+      response =
+        "❌ El vídeo se descargó pero no es un archivo válido.\n\n" +
+        "WhatsApp no lo pudo reproducir, así que no lo envié corrupto.\n\n" +
+        "Esto pasa con Instagram cuando pide login o entrega solo un fragmento. Prueba con un cookies.txt válido en Render (no lo compartas en chat), o prueba con otro reel público.";
     } else {
       response = `❌ Error de descarga:\n\n${message.slice(-600)}`;
     }
