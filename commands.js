@@ -1346,7 +1346,13 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       path.join(DATA_DIR, "cookies.txt"),
       path.join(__dirname, "cookies.txt")
     ].filter(Boolean).find(p => fs.existsSync(p));
-    if (cookieFile) {
+    // FIX v6: las cookies SOLO para IG/FB. En YouTube unas cookies viejas
+    // o de otro sitio pueden romper la extraccion y dejar el video sin
+    // formatos. El cliente Android funciona sin cookies (probado con
+    // MONTAGEM XONADA: sin cookies baja bien; con el cliente web solo,
+    // YouTube pide "Sign in to confirm you're not a bot").
+    const isYouTubeJob = sourceCommand === "play" || sourceCommand === "ytmp4" || isYoutubeUrl(url);
+    if (cookieFile && !isYouTubeJob) {
       args.push("--cookies", cookieFile);
       log("[YTDLP] Cookies activadas.");
     }
@@ -1363,8 +1369,14 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
     // que yt-dlp se quede sin formato elegible.
     args.push("--extractor-args", "youtube:player_client=android,web");
     if (mode === "audio") {
+      // FIX v6: comando plano como en terminal: `yt-dlp -x --audio-format mp3 URL`
+      // sin -f. La seleccion por defecto de yt-dlp elige el mejor audio.
+      // Probado con MONTAGEM XONADA (solo tiene el formato 18): con el
+      // cliente Android baja bien; el -f restrictivo + yt-dlp viejo no
+      // lo encontraba. Se mantiene --audio-quality 5 y el cliente Android
+      // (sin el, YouTube pide "Sign in to confirm you're not a bot").
+      // No se usa --embed-thumbnail/--embed-metadata: WhatsApp no los usa.
       args.push(
-        "-f", "bestaudio[ext=m4a]/bestaudio/best",
         "-x",
         "--audio-format", "mp3",
         "--audio-quality", "5"
@@ -1406,7 +1418,7 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
     // Información del contenido (título, canal, duración, miniatura) antes de descargar.
     try {
       const infoArgs = ["--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json", "--extractor-args", "youtube:player_client=android,web"];
-      if (cookieFile) infoArgs.push("--cookies", cookieFile);
+      if (cookieFile && !isYouTubeJob) infoArgs.push("--cookies", cookieFile);
       infoArgs.push("--js-runtimes", "node");
       infoArgs.push(input);
       const infoRes = await runProcess(getYtDlpCommand(), infoArgs, 60000);
@@ -1426,6 +1438,23 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       if (/sign in|not a bot|http error (403|429)|private video|unavailable|has been removed|login required|no está instalado|transmisión en vivo|unexpected response/.test(em)) {
         throw e;
       }
+    }
+    // FIX v6: en .play la tarjeta de info tiene que salir siempre, igual
+    // que en .ig/.fb/.tiktok. Si el info de yt-dlp fallo o vino vacio,
+    // se muestra la tarjeta con la busqueda o el enlace como titulo,
+    // en vez de dejar solo el mensaje generico sin informacion.
+    if (!notified && mode === "audio") {
+      const fallbackTitle = (sourceCommand === "play" && !playIsUrl)
+        ? String(url).slice(0, 100)
+        : String(searchTarget || url).slice(0, 100);
+      const fallbackInfo = {
+        title: fallbackTitle,
+        duration: undefined,
+        webpage_url: searchTarget || (/^https?:\/\//i.test(url) ? url : "")
+      };
+      videoInfo = videoInfo || fallbackInfo;
+      notified = true;
+      try { await sendInfoCard(sock, jid, fallbackInfo, mode, sourceCommand, url); } catch (e) { log("[INFO CARD]", e.message); }
     }
     await sendGeneric();
 
