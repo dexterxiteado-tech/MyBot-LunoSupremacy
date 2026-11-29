@@ -1,5 +1,5 @@
 // ======================================================
-// DEXTER MODZ - COMANDOS (VERSIÓN LITE, SIN yt-dlp)
+// DEXTER MODZ - COMANDOS (CON yt-dlp, con auto-update y fallback TikTok)
 // Multimedia con ffmpeg-static: no requiere Docker.
 // ======================================================
 
@@ -678,7 +678,7 @@ async function handleSoundSticker(sock, msg, jid, args) {
         "--print", "after_move:filepath"
       ];
       if (path.isAbsolute(FFMPEG)) ytdlpArgs.push("--ffmpeg-location", FFMPEG);
-      if (YTDLP_BIN === YTDLP_LOCAL) ytdlpArgs.push("--js-runtimes", "node");
+      ytdlpArgs.push("--js-runtimes", "node");
       const cookiePath = process.env.COOKIES_TXT ? path.join(workDir, "cookies.txt") : path.join(DATA_DIR, "cookies.txt");
       if (process.env.COOKIES_TXT) fs.writeFileSync(cookiePath, normalizeCookies(process.env.COOKIES_TXT), { mode: 0o600 });
       if (fs.existsSync(cookiePath)) ytdlpArgs.push("--cookies", cookiePath);
@@ -944,11 +944,25 @@ const activeDownloads = new Set();
 const YTDLP_LOCAL = path.join(os.tmpdir(), "dexter-bin", "yt-dlp");
 let YTDLP_BIN = process.env.YTDLP_PATH || "yt-dlp";
 
+async function tryUpdateYtDlp(bin) {
+  // yt-dlp se rompe seguido con TikTok/IG/FB cuando el sitio cambia.
+  // -U actualiza el binario standalone; si falla, se sigue con la versión actual.
+  try {
+    const r = await runProcess(bin, ["-U"], 120000);
+    log("[YTDLP] Actualizado:", String(r.stdout || r.stderr || "").trim().slice(0, 200));
+  } catch (e) {
+    log("[YTDLP] No se pudo actualizar (se sigue con la versión actual):", e.message);
+  }
+}
+
 async function ensureYtDlp() {
   if (process.env.YTDLP_PATH) return;
   try {
     await runProcess("yt-dlp", ["--version"], 15000);   // ¿hay uno instalado?
     YTDLP_BIN = "yt-dlp";
+    // FIX: antes hacía return aquí y la versión quedaba congelada
+    // desde el build de Docker. Ahora intenta actualizarla.
+    await tryUpdateYtDlp("yt-dlp");
     return;
   } catch (_) {}
 
@@ -969,7 +983,10 @@ async function ensureYtDlp() {
   } catch (e) {
     log("[YTDLP] No se pudo descargar:", e.message);
   }
-  if (fs.existsSync(YTDLP_LOCAL)) YTDLP_BIN = YTDLP_LOCAL;
+  if (fs.existsSync(YTDLP_LOCAL)) {
+    YTDLP_BIN = YTDLP_LOCAL;
+    await tryUpdateYtDlp(YTDLP_LOCAL);
+  }
 }
 
 function getYtDlpCommand() {
@@ -1236,7 +1253,7 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
     // El archivo se guarda temporalmente y se elimina en el finally de esta tarea.
     if (path.isAbsolute(FFMPEG)) args.push("--ffmpeg-location", FFMPEG);
     // yt-dlp reciente necesita un motor de JavaScript para YouTube; se usa Node.
-    if (YTDLP_BIN === YTDLP_LOCAL) args.push("--js-runtimes", "node");
+    args.push("--js-runtimes", "node");
 
     if (mode === "audio") {
       args.push(
@@ -1269,7 +1286,7 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
     try {
       const infoArgs = ["--no-warnings", "--no-playlist", "--skip-download", "--dump-single-json"];
       if (cookieFile) infoArgs.push("--cookies", cookieFile);
-      if (YTDLP_BIN === YTDLP_LOCAL) infoArgs.push("--js-runtimes", "node");
+      infoArgs.push("--js-runtimes", "node");
       infoArgs.push(input);
       const infoRes = await runProcess(getYtDlpCommand(), infoArgs, 60000);
       let info = JSON.parse(infoRes.stdout.trim());
@@ -1285,7 +1302,7 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       const em = String(e.message || e).toLowerCase();
       log("[YTDLP INFO]", e.message);
       // Errores que se repetirían al descargar: se avisa de una vez.
-      if (/sign in|not a bot|http error (403|429)|private video|unavailable|has been removed|login required|no está instalado|transmisión en vivo/.test(em)) {
+      if (/sign in|not a bot|http error (403|429)|private video|unavailable|has been removed|login required|no está instalado|transmisión en vivo|unexpected response/.test(em)) {
         throw e;
       }
     }
@@ -1394,6 +1411,13 @@ async function downloadAndSend(sock, jid, url, mode, sourceCommand) {
       response =
         "⚠️ YouTube bloqueó la búsqueda desde el servidor.\n\n" +
         "Prueba con el enlace del video:\n.play https://youtu.be/...";
+    } else if (
+      lower.includes("unexpected response")
+    ) {
+      response =
+        "⚠️ TikTok / el sitio cambió su página y esta versión de yt-dlp ya no la entiende.\n\n" +
+        "Ya intenté actualizar yt-dlp automáticamente al arrancar. Si sigue fallando, haz un redeploy en Render para bajar la última versión del Dockerfile, y prueba de nuevo en unos minutos.\n\n" +
+        "Para TikTok, también prueba .tiktoksearch y luego Download, que ahora intenta el enlace directo de TikWM antes de usar yt-dlp.";
     } else if (
       lower.includes("private video") ||
       lower.includes("video unavailable") ||
@@ -2789,6 +2813,21 @@ async function handleTikTokNext(sock, jid) {
 async function handleTikTokSearchDownload(sock, jid) {
   const current = tiktokSearchSessions.get(jid)?.current;
   if (!current) return sock.sendMessage(jid, { text: "Primero busca un vídeo con .tiktoksearch." });
+  // FIX: TikWM ya entrega un mp4 directo (hdplay/play). Antes se ignoraba
+  // y se forzaba yt-dlp con la URL del post, que es justo lo que falla con
+  // "Unexpected response". Ahora se prueba el directo primero.
+  if (current.mediaUrl) {
+    try {
+      await sock.sendMessage(jid, {
+        video: { url: current.mediaUrl },
+        mimetype: "video/mp4",
+        caption: `🔥 ${BOT_NAME}\n\n🎬 ${current.title}\n👤 ${current.username}\n⏱️ ${current.duration}\n\n👤 by Dxx Modz Sk`
+      });
+      return;
+    } catch (e) {
+      log("[TIKTOK SEARCH DOWNLOAD DIRECTO]", e.message);
+    }
+  }
   if (current.postUrl) return heavy(sock, jid, () => downloadAndSend(sock, jid, current.postUrl, "video", "tiktok"));
   if (current.mediaUrl) {
     try {
